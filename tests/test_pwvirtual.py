@@ -6,8 +6,9 @@ import subprocess
 
 import pytest
 
-from aa_hdspe_mixer.core.pwvirtual import (INPUT, OUTPUT, MockVirtualDevices, Target, VirtualDevice,
-                                           VirtualDevices, conf_text, link_script, parse_dump, unit_text)
+from aa_hdspe_mixer.core.pwvirtual import (INPUT, OUTPUT, PRO_AUDIO, MockVirtualDevices, Target, VirtualDevice,
+                                           VirtualDevices, conf_text, find_move, link_script, parse_dump,
+                                           split_target, unit_text)
 
 OUT_NODE = "alsa_output.pci-0000_0a_00.0.pro-output-0"
 IN_NODE = "alsa_input.pci-0000_0a_00.0.pro-input-0"
@@ -31,9 +32,22 @@ def link(i, out_port, in_port):
     return {"id": i, "type": "PipeWire:Interface:Link", "info": {"output-port-id": out_port, "input-port-id": in_port}}
 
 
+def card_device(i, card, name, profile, profiles=(("off", 0, "Off"),
+                                                   ("output:multichannel-output+input:multichannel-input", 1,
+                                                    "Multichannel Duplex"),
+                                                   ("pro-audio", 3, "Pro Audio"))):
+    return {"id": i, "type": "PipeWire:Interface:Device",
+            "info": {"props": {"device.name": name, "device.api": "alsa", "api.alsa.card": card},
+                     "params": {"EnumProfile": [{"index": x, "name": n, "description": d} for n, x, d in profiles],
+                                "Profile": [{"index": dict((n, x) for n, x, _d in profiles)[profile],
+                                             "name": profile}]}}}
+
+
 def dump():
     aux16 = [f"AUX{i}" for i in range(16)]
     return [
+        card_device(5, 0, "alsa_card.pci-0000_0a_00.0", "pro-audio"),
+        card_device(6, 1, "alsa_card.other", "off"),
         node(10, OUT_NODE, "Audio/Sink", card=0, positions=aux16),
         node(11, IN_NODE, "Audio/Source", card=0),                     # positions from its ports
         node(12, "alsa_output.other", "Audio/Sink", card=1, positions=["FL", "FR"]),
@@ -85,7 +99,7 @@ class Fake(VirtualDevices):
 
     def __init__(self, tmp_path):
         super().__init__(root=str(tmp_path / "virtual"), unit_dir=str(tmp_path / "units"))
-        self.calls, self.linked, self.unit_state = [], [], "active"
+        self.calls, self.linked, self.unit_state, self.profiles_set = [], [], "active", []
         self.objs = dump()
 
     def _systemctl(self, *args):
@@ -100,6 +114,10 @@ class Fake(VirtualDevices):
     def _link(self, a, b):
         self.linked.append((a, b))
         return True
+
+    def _set_profile(self, device_id, index):
+        self.profiles_set.append((device_id, index))
+        return ""
 
 
 def test_create_start_and_remove(tmp_path):
@@ -163,3 +181,72 @@ def test_status_and_link_repair(tmp_path):
     assert m.status(0)[1][dev.id][0] == "starting"
     m.objs = [o for o in dump() if o["id"] not in (10, 20, 21)]                # the card's device gone
     assert m.status(0)[1][dev.id][0] == "warning"
+
+
+def moved_dump(profile="output:multichannel-output+input:multichannel-input"):
+    """dump() after a PCI Express card was added: the card at 0b, on WirePlumber's default profile."""
+    aux16 = [f"AUX{i}" for i in range(16)]
+    part = ("pro-output-0", "pro-input-0") if profile == "pro-audio" \
+        else ("multichannel-output", "multichannel-input")
+    return [card_device(5, 0, "alsa_card.pci-0000_0b_00.0", profile),
+            node(10, f"alsa_output.pci-0000_0b_00.0.{part[0]}", "Audio/Sink", card=0, positions=aux16),
+            node(11, f"alsa_input.pci-0000_0b_00.0.{part[1]}", "Audio/Source", card=0, positions=aux16)]
+
+
+def test_split_target_and_the_cards_device():
+    assert split_target(OUT_NODE) == ("alsa_output.", "pci-0000_0a_00.0", "pro-output-0")
+    assert split_target("alsa_input.usb-X-00.multichannel-input") == ("alsa_input.", "usb-X-00", "multichannel-input")
+    assert split_target("aa-hdspe.out-x") is None
+    card = parse_dump(dump(), 0).card
+    assert (card.id, card.hw_id, card.profile, card.profile_text()) == (5, "pci-0000_0a_00.0", PRO_AUDIO, "Pro Audio")
+    assert card.profiles[PRO_AUDIO] == (3, "Pro Audio")
+    assert parse_dump(dump(), 1).card.hw_id == "alsa_card.other"[len("alsa_card."):]
+    assert parse_dump(dump(), 5).card is None
+
+
+def test_a_moved_card_is_found_and_only_then(tmp_path):
+    m = Fake(tmp_path)
+    snap = m.snapshot(0)
+    out = m.create("Monitors", OUTPUT, snap.targets[OUTPUT], ["AUX2", "AUX3"])
+    inp = m.create("Mic", INPUT, snap.targets[INPUT], ["AUX0", "AUX1"])
+    assert find_move(m.devices(), snap) is None                         # the same address: nothing to offer
+
+    m.objs = [o for o in dump() if o["id"] not in (5, 10, 11, 20, 21)]
+    assert find_move(m.devices(), m.snapshot(0)) is None                # the card is gone: nowhere to move to
+
+    m.objs = moved_dump()
+    mv = find_move(m.devices(), m.snapshot(0))
+    assert (mv.old, mv.new, [d.id for d in mv.devices]) == ("pci-0000_0a_00.0", "pci-0000_0b_00.0", [inp.id, out.id])
+    assert (mv.pro, mv.on_pro, mv.can_pro, mv.profile_text) == (True, False, True, "Multichannel Duplex")
+    assert m.status(0)[1][out.id][0] == "warning"
+
+
+def test_reassign_with_pro_audio(tmp_path):
+    m = Fake(tmp_path)
+    snap = m.snapshot(0)
+    out = m.create("Monitors", OUTPUT, snap.targets[OUTPUT], ["AUX2", "AUX3"])
+    m.create("Mic", INPUT, snap.targets[INPUT], ["AUX0", "AUX1"])
+    m.objs = moved_dump()
+    m.calls.clear()
+    assert m.reassign(0, pro_audio=True) == ""
+    assert m.profiles_set == [(5, 3)]                                   # the card's device, Pro Audio's index
+    assert {d.target for d in m.devices()} == {"alsa_output.pci-0000_0b_00.0.pro-output-0",
+                                               "alsa_input.pci-0000_0b_00.0.pro-input-0"}
+    assert "pci-0000_0b_00.0" in open(tmp_path / "virtual" / f"{out.id}.link.sh").read()
+    assert m.calls == [("daemon-reload",), ("restart", "--no-block", "aa-hdspe-virtual-in-mic.service",
+                                            "aa-hdspe-virtual-out-monitors.service")]
+    m.objs = moved_dump("pro-audio")                                    # PipeWire, a moment later
+    assert find_move(m.devices(), m.snapshot(0)) is None
+    assert m.reassign(0, pro_audio=True) != ""                          # nothing left to do
+
+
+def test_reassign_without_pro_audio(tmp_path):
+    m = Fake(tmp_path)
+    snap = m.snapshot(0)
+    out = m.create("Monitors", OUTPUT, snap.targets[OUTPUT], ["AUX2", "AUX3"])
+    m.objs = moved_dump()
+    assert m.reassign(0, pro_audio=False) == ""
+    assert m.profiles_set == []
+    assert m.get(out.id).target == "alsa_output.pci-0000_0b_00.0.pro-output-0"
+    assert find_move(m.devices(), m.snapshot(0)) is None                # same address: no more Re-assign
+    assert m.status(0)[1][out.id][0] == "warning"                       # but silent until on Pro Audio

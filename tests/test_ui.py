@@ -556,6 +556,30 @@ def test_pipewire_virtual_devices_panel(ui):
     assert names() == [("output", "Monitors")]
 
 
+def test_virtual_devices_reassigned_after_the_card_moved(ui):
+    vd = ui.engine.backend.virtual
+    ui.bridge.createVirtualDevice("output", "Monitors", "AUX0", "AUX1")
+    ui.bridge.pipewirePanelOpen = True
+    ui.wait()
+    assert not ui.item("vdReassign").isVisible() and ui.bridge.virtualMove == {}   # same address: no button
+
+    vd.move_card()                                          # a PCI Express card added: 0a -> 0b, Multichannel
+    ui.bridge.refreshVirtual()
+    ui.wait()
+    assert ui.bridge.virtualDevices[0]["state"] == "warning"
+    ui.click(ui.item("vdReassign"))
+    from PySide6.QtCore import QObject
+    dlg = ui.win.findChild(QObject, "reassignDialog")                   # a popup, not an item
+    assert dlg.property("visible") and dlg.property("offerPro")
+    pro = ui.item("reassignPro")
+    assert pro.isVisible() and pro.property("checked")
+    ui.click(ui.item("reassignApply"))
+    assert vd.profile == "pro-audio" and ("pw-cli", "set-param", "50", "Profile", "3") in vd.commands
+    assert vd.get("out-monitors").target == "alsa_output.pci-0000_0b_00.0.pro-output-0"
+    ui.wait()
+    assert ui.bridge.virtualDevices[0]["state"] == "ok" and not ui.item("vdReassign").isVisible()
+
+
 def test_virtual_device_draft_keeps_its_choices_through_refreshes(ui):
     ui.bridge.pipewirePanelOpen = True
     ui.wait()

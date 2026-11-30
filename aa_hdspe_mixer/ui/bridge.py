@@ -24,7 +24,7 @@ from ..core.osc import OscBinding, OscControl, UdpTransport
 from ..core import shortcuts as keysmod
 from ..core.shortcuts import KeyBinding, ShortcutControl
 from ..core.meters import SPEED_NAMES, linear_to_db
-from ..core.pwvirtual import DIRECTIONS, INPUT, OUTPUT
+from ..core.pwvirtual import DIRECTIONS, INPUT, OUTPUT, find_move
 from ..core.routing import Unit, format_db, parse_db, raw_to_db
 from ..core.tone import pcm_order
 
@@ -448,9 +448,46 @@ class Bridge(QObject):
                       "channels": [{"value": p, "text": self._channel_label(d, p, len(pos))} for p in pos]}
         return out
 
+    def _virtual_move(self):
+        return find_move(self.vd.devices(), self._vd_snap) if self._vd_snap else None
+
+    @Property("QVariantMap", notify=virtualChanged)
+    def virtualMove(self):
+        """{} or, when the card's hardware address changed under the virtual devices (a PCI Express card added
+        or removed): {"old", "new" addresses, "devices": names, "pro": made on Pro Audio, "onPro": the card is
+        on it now, "canPro": it has it, "profileText": its profile now}. Re-assign is offered then."""
+        m = self._virtual_move()
+        if m is None:
+            return {}
+        return {"old": m.old, "new": m.new, "devices": [d.name for d in m.devices], "pro": m.pro,
+                "onPro": m.on_pro, "canPro": m.can_pro, "profileText": m.profile_text}
+
+    @Slot(bool)
+    def reassignVirtual(self, pro_audio):
+        """Moves the virtual devices to the card's new hardware address (VirtualDevices.reassign), switching the card
+        to Pro Audio first with pro_audio. In a thread unless simulated; the 2 s refresh shows the result."""
+        card = self.e.info.index
+
+        def work():
+            err = self.vd.reassign(card, pro_audio)
+            if err:
+                self.notify.emit("error", "Re-assigning the virtual devices: " + err)
+            else:
+                self.notify.emit("info", "Virtual devices re-assigned to the card's new address.")
+            self._vd_busy = False               # the next 2 s refresh (the panel is open) shows it
+        self._vd_busy = True                    # no refresh in between: it would see the old state
+        if card < 0:
+            work()
+            self.refreshVirtual()
+        else:
+            threading.Thread(target=work, daemon=True, name="virtual-reassign").start()
+
     @Property("QVariantList", notify=virtualChanged)
     def virtualDevices(self):
-        """The devices made so far, inputs first, then outputs, each by name."""
+        """The devices made so far, inputs first, then outputs, each by name. "moved": made for the card's
+        old hardware address (Re-assign)."""
+        move = self._virtual_move()
+        moved = {d.id for d in move.devices} if move else set()
         out = []
         for dev in self.vd.devices():
             state, text = self._vd_states.get(dev.id, ("starting", "Checking…"))
@@ -460,7 +497,7 @@ class Bridge(QObject):
             out.append({"id": dev.id, "name": dev.name, "direction": dev.direction,
                         "kindText": "VIRTUAL " + dev.direction.upper(),
                         "left": labels[0], "right": labels[1], "nodeName": dev.node_name,
-                        "target": dev.target, "state": state, "stateText": text})
+                        "target": dev.target, "state": state, "stateText": text, "moved": dev.id in moved})
         return out
 
     @Slot(str, str, str, str, result=str)

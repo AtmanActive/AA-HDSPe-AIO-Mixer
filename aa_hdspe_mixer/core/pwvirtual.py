@@ -15,6 +15,12 @@ How one works (the same method as PipeWireController, written anew here):
   after the app quits, comes back at login, and restarts with PipeWire. Creating or removing one leaves the
   rest of the audio alone: nothing restarts PipeWire.
 
+- A device names the card's PipeWire device, and that name has the card's hardware address in it
+  (alsa_output.pci-0000_0a_00.0.pro-output-0). Adding or removing a PCI Express card can shift the address;
+  then the devices can't find the card, and WirePlumber, which keeps the profile by that name, puts the card
+  on its default profile, not Pro Audio. find_move() sees that, and reassign() moves the devices to the new
+  address, switching the card back to Pro Audio first if asked.
+
 Files: <config>/aa-hdspe-aio-mixer/virtual/<id>.json (what the app knows about the device), <id>.conf and
 <id>.link.sh (generated), and <config>/systemd/user/aa-hdspe-virtual-<id>.service.
 """
@@ -36,6 +42,9 @@ VIRTUAL_POSITIONS = ("FL", "FR")
 UNIT_PREFIX = "aa-hdspe-virtual-"
 NODE_PREFIX = "aa-hdspe."
 LINK_WAIT_S = 60                            # the link script waits this long for the card's ports
+PRO_AUDIO = "pro-audio"                     # WirePlumber's name for the Pro Audio profile
+CARD_PREFIX = "alsa_card."                  # a card's PipeWire device: alsa_card.<hardware address>
+NODE_PREFIXES = {OUTPUT: "alsa_output.", INPUT: "alsa_input."}
 
 
 def _xdg_config() -> str:
@@ -80,12 +89,75 @@ class Target:
 
 
 @dataclass
+class CardDevice:
+    """The card's PipeWire device (the one with the profiles), e.g. alsa_card.pci-0000_0b_00.0."""
+    id: int                                 # PipeWire object id, for pw-cli
+    name: str
+    profile: str = ""                       # the active profile, e.g. "pro-audio"
+    profiles: dict[str, tuple[int, str]] = field(default_factory=dict)   # name -> (index, description)
+
+    @property
+    def hw_id(self) -> str:                 # its hardware address: pci-0000_0b_00.0
+        return self.name[len(CARD_PREFIX):] if self.name.startswith(CARD_PREFIX) else self.name
+
+    def profile_text(self, name: str | None = None) -> str:
+        name = self.profile if name is None else name
+        return (self.profiles.get(name) or (0, ""))[1] or name
+
+
+@dataclass
 class Snapshot:
     """What PipeWire has now (from one pw-dump)."""
     nodes: set[str] = field(default_factory=set)
     ports: set[str] = field(default_factory=set)                 # "node:port"
     links: set[tuple[str, str]] = field(default_factory=set)     # ("node:port" out, "node:port" in)
     targets: dict[str, Target] = field(default_factory=dict)     # direction -> the card's device
+    card: CardDevice | None = None
+
+
+def split_target(node: str) -> tuple[str, str, str] | None:
+    """("alsa_output.", hardware address, profile part) of a card device's node name, e.g.
+    alsa_output.pci-0000_0a_00.0.pro-output-0 -> ("alsa_output.", "pci-0000_0a_00.0", "pro-output-0").
+    The profile part (the ALSA mapping) has no dots; the address can."""
+    for prefix in NODE_PREFIXES.values():
+        if node.startswith(prefix):
+            hw, dot, part = node[len(prefix):].rpartition(".")
+            if dot and hw and part:
+                return prefix, hw, part
+    return None
+
+
+@dataclass
+class Move:
+    """Virtual devices made for the card at an address it no longer has, and where the card is now."""
+    old: str                                # hardware address they were made for
+    new: str                                # the card's address now
+    devices: list[VirtualDevice]
+    pro: bool                               # made on Pro Audio
+    on_pro: bool                            # the card is on Pro Audio now
+    can_pro: bool                           # the card has a Pro Audio profile
+    profile_text: str                       # the card's profile now, e.g. "Multichannel Duplex"
+
+
+def find_move(devs: list[VirtualDevice], snap: Snapshot) -> Move | None:
+    """The devices that can't find the card because its hardware address changed, or None. Only when their
+    card device is gone and the card (the same ALSA card) is in PipeWire under another address."""
+    card = snap.card
+    if card is None:
+        return None
+    by_old: dict[str, list[VirtualDevice]] = {}
+    for d in devs:
+        parts = split_target(d.target)
+        if parts and d.target not in snap.nodes and parts[1] != card.hw_id:
+            by_old.setdefault(parts[1], []).append(d)
+    if not by_old:
+        return None
+    old = max(by_old, key=lambda k: len(by_old[k]))         # (more than one old address: the most devices)
+    moved = sorted(by_old[old], key=VirtualDevice.sort_key)
+    return Move(old=old, new=card.hw_id, devices=moved,
+                pro=all(split_target(d.target)[2].startswith("pro-") for d in moved),
+                on_pro=card.profile == PRO_AUDIO, can_pro=PRO_AUDIO in card.profiles,
+                profile_text=card.profile_text())
 
 
 def _positions(props: dict) -> list[str]:
@@ -119,6 +191,19 @@ def parse_dump(objs: list, card: int) -> Snapshot:
             port_node[o["id"]] = int(p.get("node.id", -1))
             node_ports.setdefault(int(p.get("node.id", -1)), []).append((info.get("direction", ""), p["port.name"]))
     snap.nodes = set(node_names.values())
+    for o in objs:                          # the card's PipeWire device: its address and profiles
+        if o.get("type") != "PipeWire:Interface:Device":
+            continue
+        info = o.get("info") or {}
+        p = info.get("props") or {}
+        if str(p.get("api.alsa.card", p.get("alsa.card", ""))) != str(card) or not p.get("device.name"):
+            continue
+        params = info.get("params") or {}
+        profiles = {str(x["name"]): (int(x.get("index", 0)), str(x.get("description", "")))
+                    for x in params.get("EnumProfile") or [] if isinstance(x, dict) and "name" in x}
+        active = next((str(x["name"]) for x in params.get("Profile") or [] if isinstance(x, dict) and "name" in x), "")
+        snap.card = CardDevice(int(o["id"]), str(p["device.name"]), active, profiles)
+        break
     for pid, name in port_names.items():
         if port_node[pid] in node_names:
             snap.ports.add(f"{node_names[port_node[pid]]}:{name}")
@@ -332,6 +417,12 @@ class VirtualDevices:
     def _link(self, out_port: str, in_port: str) -> bool:
         return self._run("pw-link", out_port, in_port, timeout=5)[0] == 0
 
+    def _set_profile(self, device_id: int, index: int) -> str:
+        """Sets a PipeWire device's profile; save: WirePlumber remembers it. "" or the error."""
+        rc, _out, err = self._run("pw-cli", "set-param", str(device_id), "Profile",
+                                  f"{{ index: {index}, save: true }}", timeout=5)
+        return "" if rc == 0 else (err.strip() or "pw-cli couldn't set the card's profile")
+
     def available(self) -> str:
         """"" when PipeWire and systemd's user manager are there to run virtual devices, else why not."""
         for tool in ("pipewire", "pw-dump", "pw-link", "systemctl"):
@@ -388,6 +479,28 @@ class VirtualDevices:
         self._systemctl("daemon-reload")
         return "" if rc == 0 else (err.strip() or f"systemctl couldn't stop {dev.unit}")
 
+    def reassign(self, card: int, pro_audio: bool) -> str:
+        """Moves the devices that lost the card (find_move) to its new address: their files are written again
+        and their units restarted. With pro_audio, first switches the card to Pro Audio. "" or the error."""
+        snap = self.snapshot(card)
+        move = find_move(self._load_all(), snap)
+        if move is None:
+            return "The virtual devices don't need re-assigning now."
+        if pro_audio and not move.on_pro:
+            if not move.can_pro:
+                return "The card has no Pro Audio profile."
+            err = self._set_profile(snap.card.id, snap.card.profiles[PRO_AUDIO][0])
+            if err:
+                return err
+        for d in move.devices:
+            prefix, _old, part = split_target(d.target)
+            d.target = f"{prefix}{move.new}.{part}"
+            self._store(d)
+        rc, _out, err = self._systemctl("daemon-reload")
+        if rc == 0:                             # its link script runs again, for the new address
+            rc, _out, err = self._systemctl("restart", "--no-block", *(d.unit for d in move.devices))
+        return "" if rc == 0 else (err.strip() or "systemctl couldn't restart the devices")
+
     # ---- state
     def snapshot(self, card: int) -> Snapshot:
         return parse_dump(self._dump(), card)
@@ -429,14 +542,43 @@ class VirtualDevices:
 
 class MockVirtualDevices(VirtualDevices):
     """For the simulated card: kept in memory, "runs" at once, and the card is a Pro Audio device with 16
-    playback and 18 capture channels."""
+    playback and 18 capture channels. move_card() simulates a PCI Express card added: a new address, and
+    WirePlumber's default profile."""
+
+    PROFILES = {"off": (0, "Off"), "output:multichannel-output+input:multichannel-input": (1, "Multichannel Duplex"),
+                PRO_AUDIO: (3, "Pro Audio")}
 
     def __init__(self, playback: int = 16, capture: int = 18):
         super().__init__(root="/nonexistent", unit_dir="/nonexistent")
         self._devs: dict[str, VirtualDevice] = {}
-        self.out_target = Target("alsa_output.mock.pro-output-0", [f"AUX{i}" for i in range(playback)])
-        self.in_target = Target("alsa_input.mock.pro-input-0", [f"AUX{i}" for i in range(capture)])
+        self._counts = (playback, capture)
+        self.hw_id, self.profile = "pci-0000_0a_00.0", PRO_AUDIO
         self.commands: list[tuple[str, ...]] = []
+
+    def move_card(self, hw_id: str = "pci-0000_0b_00.0",
+                  profile: str = "output:multichannel-output+input:multichannel-input"):
+        self.hw_id, self.profile = hw_id, profile
+
+    def _target(self, direction: str) -> Target | None:
+        if self.profile == "off":
+            return None
+        part = ("pro-output-0" if direction == OUTPUT else "pro-input-0") if self.profile == PRO_AUDIO \
+            else "multichannel-" + direction
+        n = self._counts[0] if direction == OUTPUT else self._counts[1]
+        return Target(f"{NODE_PREFIXES[direction]}{self.hw_id}.{part}", [f"AUX{i}" for i in range(n)])
+
+    @property
+    def out_target(self) -> Target | None:
+        return self._target(OUTPUT)
+
+    @property
+    def in_target(self) -> Target | None:
+        return self._target(INPUT)
+
+    def _set_profile(self, device_id, index):
+        self.commands.append(("pw-cli", "set-param", str(device_id), "Profile", str(index)))
+        self.profile = next(n for n, (i, _t) in self.PROFILES.items() if i == index)
+        return ""
 
     def available(self):
         return ""
@@ -460,13 +602,18 @@ class MockVirtualDevices(VirtualDevices):
         return True
 
     def snapshot(self, card):
-        snap = Snapshot(targets={OUTPUT: self.out_target, INPUT: self.in_target})
-        for t, prefix in ((self.out_target, "playback_"), (self.in_target, "capture_")):
+        snap = Snapshot(card=CardDevice(50, CARD_PREFIX + self.hw_id, self.profile, dict(self.PROFILES)))
+        for direction, prefix in ((OUTPUT, "playback_"), (INPUT, "capture_")):
+            t = self._target(direction)
+            if t is None:
+                continue
+            snap.targets[direction] = t
             snap.nodes.add(t.node)
             snap.ports |= {f"{t.node}:{prefix}{c}" for c in t.positions}
         for d in self._devs.values():
             snap.nodes |= {d.node_name, d.hw_node}
             pairs = d.link_pairs()
-            snap.ports |= {p for pair in pairs for p in pair}
-            snap.links |= set(pairs)
+            snap.ports |= {p for pair in pairs for p in pair if p.startswith(d.hw_node + ":")}
+            if all(p in snap.ports for pair in pairs for p in pair):
+                snap.links |= set(pairs)
         return snap

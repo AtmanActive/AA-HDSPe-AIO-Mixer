@@ -13,6 +13,7 @@ Item {
     property alias hueStep: hueDlg
     property alias recall: recallDlg
     property alias importer: importDlg
+    property alias reassign: reassignDlg
 
     Dialog {
         id: renameDlg
@@ -332,6 +333,72 @@ Item {
             var from = presetChoice > 0 ? filePresets[presetChoice - 1].slot : -1
             mixer.confirmImport(picked(), from, from >= 0 ? presetSlot : -1)
         }
+    }
+
+    // Virtual PipeWire devices made for the card's old hardware address (a PCI Express card was added or
+    // removed): moves them to the new one, and can put the card back on Pro Audio (core/pwvirtual.py).
+    Dialog {
+        id: reassignDlg
+        objectName: "reassignDialog"
+        property var move: ({})
+        readonly property bool offerPro: !!move.pro && !move.onPro && !!move.canPro
+        function openNow() { move = mixer.virtualMove; proBox.checked = true; open() }
+        property int contentWidthHint: 460
+        title: "Re-assign Virtual Devices"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(contentWidthHint, (parent ? parent.width : 800) - 40)
+        footer: DialogButtonBox {
+            Button {
+                objectName: "reassignApply"
+                text: "Re-assign"
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                highlighted: true
+            }
+            Button { text: "Cancel"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+        }
+        ColumnLayout {
+            width: parent.width
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: "These virtual audio devices were made for the card at hardware address " + (reassignDlg.move.old || "")
+                      + ". But the card is now at " + (reassignDlg.move.new || "") + ", so they can't find it and "
+                      + "are thus silent. The hardware address can change when a PCI Express card is added, removed or moved to "
+                      + "another slot."
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                wrapMode: Text.WordWrap
+                text: (reassignDlg.move.devices || []).map(n => "• " + n).join("\n")
+                font.bold: true
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: "Re-assign moves them to the new hardware address keeping the same names and channels."
+            }
+            CheckBox {
+                id: proBox
+                objectName: "reassignPro"
+                visible: reassignDlg.offerPro
+                leftPadding: 0
+                text: "Set the card PipeWire audio mode to Pro Audio"
+            }
+            Label {
+                visible: reassignDlg.offerPro
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: Theme.textFaint; font.pixelSize: 11
+                text: "The card is now on " + (reassignDlg.move.profileText || "") + ": for a card at a new "
+                      + "address, the desktop picks its default profile. The saved virtual devices were made on Pro Audio"
+                      + (proBox.checked ? "." : ", and may stay silent until the card is back on it again (the desktop's "
+                                                 + "sound settings).")
+            }
+        }
+        onAccepted: mixer.reassignVirtual(offerPro && proBox.checked)
     }
 
     Dialog {

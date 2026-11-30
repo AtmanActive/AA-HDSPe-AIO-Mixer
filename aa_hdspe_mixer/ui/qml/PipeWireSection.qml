@@ -5,7 +5,8 @@ import QtQuick.Layouts
 // Virtual PipeWire devices section of the side panel (plug button in the toolbar): stereo inputs and outputs
 // on chosen channels of the card, for desktop apps (core/pwvirtual.py). Add Input / Add Output in the panel's
 // header open a new box at the top: a name, a channel for left and right, then Apply makes the device. A device
-// made has only Remove. Below the new boxes, the devices made: inputs first, then outputs, each by name.
+// made has Remove, and Re-assign… when the card is at a new hardware address (Dialogs.qml). Below the new
+// boxes, the devices made: inputs first, then outputs, each by name.
 ColumnLayout {
     id: pw
     spacing: 10
@@ -180,12 +181,24 @@ ColumnLayout {
                     font.pixelSize: 11
                 }
             }
-            Button {
-                objectName: "vdRemove"
-                text: "Remove"
-                onClicked: mixer.removeVirtualDevice(dev.modelData.id)
-                ToolTip.visible: hovered; ToolTip.delay: 600
-                ToolTip.text: "Stops this device and deletes it. Apps using it move to another device."
+            RowLayout {
+                spacing: 8
+                Button {        // only when the card is in PipeWire under a new hardware address
+                    objectName: "vdReassign"
+                    visible: dev.modelData.moved
+                    text: "Re-assign…"
+                    highlighted: true
+                    onClicked: dialogs.reassign.openNow()
+                    ToolTip.visible: hovered; ToolTip.delay: 600
+                    ToolTip.text: "This card moved to a new PCI hardware address."
+                }
+                Button {
+                    objectName: "vdRemove"
+                    text: "Remove"
+                    onClicked: mixer.removeVirtualDevice(dev.modelData.id)
+                    ToolTip.visible: hovered; ToolTip.delay: 600
+                    ToolTip.text: "Stops this device and deletes it. Apps using it move to another device."
+                }
             }
         }
     }

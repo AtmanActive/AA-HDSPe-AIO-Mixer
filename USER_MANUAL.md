@@ -60,11 +60,12 @@
   device that ordinary apps can't use; pick one of these in the desktop's sound settings instead.
   - **Add Input** / **Add Output** in the section's header open a new box at the top: a name (what apps show),
     and the card channel for left and right, named as in the app with PipeWire's channel in brackets, e.g.
-    "AES L (AUX2)". **Apply** makes the device; **Cancel** drops the box. A device made has only **Remove**.
+    "AES L (AUX2)". **Apply** makes the device; **Cancel** drops the box. A device made has **Remove**.
     Make as many as you like. Names must differ among inputs and among outputs (an input and an output may
     share one). The devices are listed inputs first, then outputs, each by name, with their state, read every
     2 s while the section is shown: running, starting, not running, or the card's channels missing (e.g. the
     card is on another profile than when the device was made).
+  - **Re-assign…:** usually, a hardware device names the card's PipeWire device, and that name has the card's hardware (PCI) address in it, e.g. `alsa_output.pci-0000_0a_00.0.pro-output-0`. Adding, removing or moving a PCI Express card can shift that address (`0a` → `0b`) and so the virtual devices then can't find the card, and the desktop (WirePlumber, which remembers profiles by that name) puts the card on its default profile, not Pro Audio. When the app sees the card in PipeWire at another hardware address, the devices made for the old one get a **Re-assign…** button shown. Its dialog lists them, and **Re-assign** moves them all to the new address, with the same names and channels. With **Set the card to Pro Audio** ticked (shown when they were made on Pro Audio and the card is on another profile now), it first switches the card back to Pro Audio, which the desktop then remembers for the new address. Without it, the virtual devices would stay silent until the card is on Pro Audio again.
   - How: each device is a small PipeWire process of its own, loading `module-loopback` with
     `stream.dont-remix` so it uses exactly the chosen channels, linked to them with `pw-link` (WirePlumber
     doesn't route onto Pro Audio devices by itself). The same method as
