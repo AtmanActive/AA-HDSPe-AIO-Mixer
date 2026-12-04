@@ -25,6 +25,7 @@ from . import window_geometry
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ICON = os.path.join(HERE, "..", "resources", "icon_fader_3d.svg")
+ICON_RED = os.path.join(HERE, "..", "resources", "icon_fader_3d_red.svg")    # during a PipeWire mismatch
 INSTANCE_KEY = f"{APP_ID}-{os.getuid()}"
 
 
@@ -48,6 +49,7 @@ class Shell(QObject):
         bridge.metersEnabledChanged.connect(self._update_mode)
         bridge.presetsChanged.connect(self._rebuild_tray_menu)
         bridge.restartRequested.connect(self.restart)
+        bridge.pipewireMismatchChanged.connect(self._update_icon)
 
     # ------------------------------------------------------------------ window & mode
     def attach(self, window: QWindow):
@@ -140,11 +142,22 @@ class Shell(QObject):
         self.quit()
 
     # ------------------------------------------------------------------ tray
+    def _update_icon(self):
+        """The tray and window icon: red while virtual devices can't find the card's channels in PipeWire.
+        (On Wayland the window's icon may come from the desktop entry instead, and then stays as it is.)"""
+        bad = self.bridge.pipewireMismatch
+        icon = QIcon(ICON_RED if bad else ICON)
+        self.app.setWindowIcon(icon)
+        if self.tray is not None:
+            self.tray.setIcon(icon)
+            self.tray.setToolTip(f"{APP_NAME}\n{self.engine.info.name}"
+                                 + ("\nPipeWire virtual devices can't find the card's channels" if bad else ""))
+
     def create_tray(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         self.tray = QSystemTrayIcon(QIcon(ICON), self)
-        self.tray.setToolTip(f"{APP_NAME}\n{self.engine.info.name}")
+        self._update_icon()
         self.tray.activated.connect(self._on_tray)
         self._menu = QMenu()
         self._rebuild_tray_menu()

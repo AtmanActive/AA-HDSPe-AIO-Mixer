@@ -36,6 +36,8 @@ def _sorted_by_text(items: list) -> list:
     return sorted(items, key=lambda t: [(0, int(x), "") if x.isdigit() else (1, 0, x.casefold())
                                         for x in re.split(r"(\d+)", t["text"])])
 
+START_READS = 10         # virtual devices: reads at start, 2 s apart, before a hidden app stops looking
+
 
 class Bridge(QObject):
     infoChanged = Signal()
@@ -53,6 +55,7 @@ class Bridge(QObject):
     appSettingsChanged = Signal()
     virtualChanged = Signal()          # virtual PipeWire devices: the list or their state
     virtualTargetsChanged = Signal()   # the card's PipeWire channels (only when they change: drop-downs keep)
+    pipewireMismatchChanged = Signal()      # virtual devices lost, or found again, the card's channels
     _virtualRefreshed = Signal(object, object)    # (snapshot, states), from the refresh thread
     midiChanged = Signal()             # MIDI on/off, ports, connections
     midiBindingsChanged = Signal()     # the bindings or their texts (only when they change: editors keep)
@@ -117,12 +120,20 @@ class Bridge(QObject):
             sig.connect(self.channelChanged)
         engine.layoutChanged.connect(self._check_channel)
         # Virtual PipeWire devices (plug button): their state is read every 2 s while the section is shown,
-        # and once at start, which also puts back links that went missing (pwvirtual.py).
+        # and at start, which also puts back links that went missing (pwvirtual.py). Otherwise, while the window
+        # is shown, every 10 s, or 2 s during a mismatch, for the app's icon: red while devices can't find the
+        # card's channels. Never while hidden, except at start: until all run, or START_READS reads (at login
+        # the card and the devices may come up after the app, and a hidden app wouldn't look again).
         self.vd = engine.backend.virtual_devices()
         self._vd_snap = None
         self._vd_states: dict[str, tuple[str, str]] = {}
         self._vd_busy = False
-        self._vd_timer = QTimer(self, interval=2000, timeout=self.refreshVirtual)
+        self._vd_start_left = START_READS
+        self._vd_bad = 0                    # reads in a row that found a mismatch
+        self._vd_mismatch = False
+        self._vd_was_shown = False
+        self._vd_timer = QTimer(self, interval=2000, timeout=self._virtual_tick)
+        self._vd_timer.start()
         self._virtualRefreshed.connect(self._on_virtual_refreshed)
         for sig in (engine.layoutChanged, engine.namesChanged):    # channel names follow speed, boards, names
             sig.connect(self.virtualChanged)
@@ -383,8 +394,48 @@ class Bridge(QObject):
     def pipewirePanelOpen(self, on):
         self._show_panel("pipewire", on)
 
+    def _virtual_shown(self) -> bool:
+        return self._panel == "pipewire" and self._window_shown
+
+    def _virtual_tick(self):
+        if self._virtual_shown():
+            self.refreshVirtual()
+        elif self.vd.devices():
+            # With the section closed, links are put back only at start and after a mismatch (the card's ports
+            # were gone), so links someone removed on purpose stay removed.
+            self._refresh_virtual(repair=self._vd_bad > 0 or self._vd_start_left > 0)
+
+    @Property(bool, notify=pipewireMismatchChanged)
+    def pipewireMismatch(self):
+        """Virtual devices can't find the card's channels in PipeWire (another profile or hardware address)."""
+        return self._vd_mismatch
+
+    def _update_mismatch(self):
+        """On at the second read in a row that finds it (the card may just be starting, as at login), off at
+        the first that doesn't."""
+        if self._vd_snap is not None and not self._vd_snap.nodes:
+            return                                  # PipeWire didn't answer: not known
+        bad = any(state == "warning" for state, _text in self._vd_states.values())
+        self._vd_bad = self._vd_bad + 1 if bad else 0
+        self._update_virtual_polling()
+        if (self._vd_bad >= 2) != self._vd_mismatch:
+            self._vd_mismatch = not self._vd_mismatch
+            self.pipewireMismatchChanged.emit()
+
+    def _update_virtual_polling(self):
+        ms = 2000 if self._virtual_shown() or self._vd_bad or self._vd_start_left else 10000
+        if self._vd_timer.interval() != ms:
+            self._vd_timer.setInterval(ms)          # (restarts it)
+        if not (self._window_shown or self._vd_start_left):
+            self._vd_timer.stop()
+        elif not self._vd_timer.isActive():
+            self._vd_timer.start()
+
     @Slot()
     def refreshVirtual(self):
+        self._refresh_virtual(repair=True)
+
+    def _refresh_virtual(self, repair: bool):
         """Reads the devices' state from PipeWire and systemd, in a thread unless simulated."""
         if self._vd_busy:
             return
@@ -393,7 +444,7 @@ class Bridge(QObject):
 
         def work():
             try:
-                snap, states = self.vd.status(card)
+                snap, states = self.vd.status(card, repair)
             except Exception as e:                  # noqa: BLE001 - shown, not fatal
                 snap, states = None, {"": ("error", str(e))}
             self._virtualRefreshed.emit(snap, states)
@@ -408,6 +459,12 @@ class Bridge(QObject):
         if snap is not None:
             self._vd_snap = snap
         self._vd_states = states
+        if self._vd_start_left:
+            settled = not states or (snap is not None and snap.nodes and all(s == "ok" for s, _t in states.values()))
+            self._vd_start_left = 0 if settled else self._vd_start_left - 1
+        if snap is not None:
+            self._update_mismatch()
+        self._update_virtual_polling()
         self.virtualChanged.emit()
         if (self._vd_snap.targets if self._vd_snap else None) != old:
             self.virtualTargetsChanged.emit()
@@ -469,7 +526,10 @@ class Bridge(QObject):
         card = self.e.info.index
 
         def work():
-            err = self.vd.reassign(card, pro_audio)
+            try:
+                err = self.vd.reassign(card, pro_audio)
+            except Exception as e:                  # noqa: BLE001 - shown; the refreshes must go on
+                err = str(e)
             if err:
                 self.notify.emit("error", "Re-assigning the virtual devices: " + err)
             else:
@@ -532,6 +592,8 @@ class Bridge(QObject):
             return
         err = self.vd.remove(dev_id)
         self._vd_states.pop(dev_id, None)
+        if not any(state == "warning" for state, _text in self._vd_states.values()):
+            self._update_mismatch()                 # the last one with a mismatch is gone
         if err:
             self.notify.emit("warning", f'Virtual {dev.direction} "{dev.name}" removed, but: {err}')
         self.virtualChanged.emit()
@@ -1088,19 +1150,20 @@ class Bridge(QObject):
 
     def set_window_shown(self, shown: bool):
         """Called by the shell when the window is shown, hidden to the tray or minimised."""
+        appeared = shown and not self._window_shown
         self._window_shown = bool(shown)
         self._update_clock_polling()
+        if appeared and not self._virtual_shown():         # the icon may be out of date (with the section open,
+            self._virtual_tick()                            # it has just been read)
         self.e.set_settings_polling(self._window_shown)    # card settings: re-read only while visible
 
     def _update_clock_polling(self):
         # The clock status is read every second only while someone can see it; so is the virtual devices'.
         self.e.set_clock_active(self._panel == "clock" and self._window_shown)
-        if self._panel == "pipewire" and self._window_shown:
-            if not self._vd_timer.isActive():
-                self._vd_timer.start()
-                self.refreshVirtual()
-        else:
-            self._vd_timer.stop()
+        was, self._vd_was_shown = self._vd_was_shown, self._virtual_shown()
+        self._update_virtual_polling()
+        if self._vd_was_shown and not was:          # just opened
+            self.refreshVirtual()
 
     @Property(bool, notify=clockChanged)
     def clockAvailable(self):

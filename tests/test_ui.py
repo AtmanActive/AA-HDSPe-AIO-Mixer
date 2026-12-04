@@ -580,6 +580,73 @@ def test_virtual_devices_reassigned_after_the_card_moved(ui):
     assert ui.bridge.virtualDevices[0]["state"] == "ok" and not ui.item("vdReassign").isVisible()
 
 
+def test_the_icon_is_red_during_a_pipewire_mismatch(ui):
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QSystemTrayIcon
+    from aa_hdspe_mixer.ui.app import ICON
+
+    def reds():                                             # (tray, window): is the icon's middle red?
+        out = []
+        for icon in (ui.shell.tray.icon(), ui.app.windowIcon()):
+            c = icon.pixmap(64, 64).toImage().pixelColor(15, 32)
+            out.append(c.red() > 180 and c.green() < 60 and c.blue() < 60)
+        return out
+
+    ui.shell.tray = QSystemTrayIcon(QIcon(ICON))            # offscreen has no tray of its own
+    vd = ui.engine.backend.virtual
+    ui.bridge.createVirtualDevice("output", "Monitors", "AUX0", "AUX1")
+    ui.shell._update_icon()
+    assert reds() == [False, False]
+    vd.move_card()                                          # with the panel closed: the background check
+    ui.bridge._virtual_tick()
+    assert reds() == [False, False]                         # once may be the card still starting
+    ui.bridge._virtual_tick()
+    assert ui.bridge.pipewireMismatch and reds() == [True, True]
+    assert "PipeWire" in ui.shell.tray.toolTip()
+    ui.bridge.reassignVirtual(True)
+    assert not ui.bridge.pipewireMismatch and reds() == [False, False]
+    assert "PipeWire" not in ui.shell.tray.toolTip()
+
+    vd.move_card("pci-0000_0b_00.0")                        # same address, another profile: a mismatch too
+    ui.bridge._virtual_tick()
+    ui.bridge._virtual_tick()
+    assert reds() == [True, True]
+    ui.bridge.removeVirtualDevice("out-monitors")           # no device left to have one
+    assert reds() == [False, False]
+
+
+def test_pipewire_is_checked_only_while_shown_and_at_start(ui):
+    b, vd = ui.bridge, ui.engine.backend.virtual
+    b.createVirtualDevice("output", "Monitors", "AUX0", "AUX1")
+    b.set_window_shown(True)
+    assert b._vd_timer.isActive() and b._vd_timer.interval() == 10000
+    b.set_window_shown(False)
+    assert not b._vd_timer.isActive()                       # hidden: never
+    vd.move_card()
+    b.set_window_shown(True)                                # shown again: looks at once, then every 2 s
+    assert b._vd_bad == 1 and b._vd_timer.isActive() and b._vd_timer.interval() == 2000
+
+    # Started hidden with a mismatch: found, then no more checks.
+    b2 = Bridge(ui.engine, b.app_settings)
+    b2.set_window_shown(False)
+    assert b2._vd_timer.isActive()
+    b2.refreshVirtual()
+    for _ in range(20):
+        if b2._vd_timer.isActive():
+            b2._virtual_tick()
+    assert b2.pipewireMismatch and not b2._vd_timer.isActive()
+
+    # Started hidden at login, the card only just coming up: back to normal, then no more checks.
+    b3 = Bridge(ui.engine, b.app_settings)
+    b3.set_window_shown(False)
+    b3.refreshVirtual()
+    b3._virtual_tick()
+    assert b3.pipewireMismatch
+    vd.move_card("pci-0000_0a_00.0", "pro-audio")
+    b3._virtual_tick()
+    assert not b3.pipewireMismatch and not b3._vd_timer.isActive()
+
+
 def test_virtual_device_draft_keeps_its_choices_through_refreshes(ui):
     ui.bridge.pipewirePanelOpen = True
     ui.wait()
